@@ -47,11 +47,11 @@
     let q = [];
     u.searchParams.forEach((v, k) => { if (k !== 't') q.push([k, v]); });
     if (path === '/store/clusters') {
-      /* the server lowercases basis, and only the T basis depends on r
-         (store.clusters keys its cache the same way) */
+      /* the server lowercases basis, and only the gr_coords basis depends on
+         r (store.clusters keys its cache the same way) */
       const basis = (q.find(([k]) => k === 'basis') || [, 'joint'])[1].toLowerCase();
       q = q.map(([k, v]) => [k, k === 'basis' ? basis : v])
-        .filter(([k]) => k !== 'r' || basis === 't');
+        .filter(([k]) => k !== 'r' || basis === 'gr_coords');
     }
     q.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     return { path, query: q, key: path + (q.length ? '?' + q.map(([k, v]) => k + '=' + v).join('&') : '') };

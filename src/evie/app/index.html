@@ -5,13 +5,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>EVIE Dashboard</title>
-<link rel="stylesheet" href="tokens.css?v=30544ea2afdd">
+<link rel="stylesheet" href="tokens.css?v=2cf47cf09f52">
 </head>
 <body>
 
 <div class="app">
   <header class="hdr">
-    <span class="hdr-brand">EVIE</span><span class="hdr-ver">v2.1.0</span>
+    <span class="hdr-brand">EVIE</span><span class="hdr-ver" id="hdrVer"></span>
     <span class="hdr-sep">│</span>
     <span class="hdr-ds" id="hdrDs">data/sun/</span>
     <div class="hdr-stages" id="stageRun" aria-label="Pipeline stage">
@@ -93,8 +93,8 @@
             <option value="joint">d_Gr,d_SPD</option>
             <option value="spd">d_SPD</option>
             <option value="gr">d_Gr</option>
-            <option value="T">T (&#8804;r)</option>
-            <option value="S">S</option>
+            <option value="gr_coords">gr_coords (&#8804;r)</option>
+            <option value="spd_coords">spd_coords</option>
           </select>
           <select class="mini-sel" id="clustMethod" aria-label="Clustering method"
                   title="Clustering algorithm"></select>
@@ -148,7 +148,7 @@
 
 <div class="tip" id="tip"></div>
 
-<script src="static-api.js?v=ad86a643c098" data-build="2627910a14b8"></script>
-<script src="app.js?v=174ef8889a10"></script>
+<script src="static-api.js?v=993414934418" data-build="a611da3a4a45"></script>
+<script src="app.js?v=4b325c1b4055"></script>
 </body>
 </html>

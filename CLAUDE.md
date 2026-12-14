@@ -61,11 +61,12 @@ which answers every `/api` fetch, `/api` image load and the `/ws` socket from th
 - **Never hand-edit `src/evie/app/`.** Re-run the script; it replaces the directory wholesale
   and refuses to delete one it did not write. It is excluded from ESLint and html-validate here
   because it is written and tested in TDA-SST.
-- `src/evie/index.njk` is the page around it: COMING SOON banner, iframe, NASA credit, and the
+- `src/evie/index.njk` is the page around it: the banner, iframe, NASA credit, and the
   required NIST footer, which is why the dashboard is framed rather than linked to directly.
-  On release day, set `repoUrl` in its front matter; that is the only change needed.
-- `evie` is private pending NIST internal review. Publishing the dashboard's browser code
-  (no Python, no analysis code) under the banner was the owner's call (2026-10-27).
+  Its front matter's `repoUrl` turns the banner into a link to the repository.
+- `evie` is public since 2026-12-14 (`https://github.com/usnistgov/evie`, 1.0.0 on PyPI), and
+  `repoUrl` points there. Re-record the demo from a clean TDA-SST `main` whenever the dashboard
+  changes; the script records the public version from TDA-SST's `export/manifest.toml`.
 
 ## Content TODO
 
