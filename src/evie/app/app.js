@@ -11,7 +11,23 @@
    between the shared drawing layer and the live-data closures, and reads at
    each site as "this needs engine data". */
 const QSP = new URLSearchParams(location.search);
-const TOKEN = QSP.get('t') || '';
+/* The session token arrives in the URL the launcher opens.  Keep it for this
+   tab in sessionStorage, so a reload still works, and take it out of the
+   address bar, where screen sharing, copy-paste and history would carry it. */
+const TOKEN = (()=>{
+  let t = QSP.get('t') || '';
+  try {
+    if (t) sessionStorage.setItem('evie-token', t);
+    else t = sessionStorage.getItem('evie-token') || '';
+  } catch (_) { /* storage blocked: the token from the URL serves this load */ }
+  if (QSP.has('t')) {
+    const keep = new URLSearchParams(location.search); keep.delete('t');
+    const q = keep.toString();
+    try { history.replaceState(null, '', location.pathname + (q ? '?'+q : '') + location.hash); }
+    catch (_) { /* a sandboxed frame may refuse; the token then stays visible */ }
+  }
+  return t;
+})();
 const LIVE = true;
 /* live-layer shim registry: everything the live closures expose to
    the shared drawing/UI layer lives on this one object — one greppable
@@ -173,11 +189,29 @@ function evieModalHide(){ const sc=document.getElementById('modalScrim'); if(sc)
       +`<button id="mQuit" class="danger">⏻ quit &amp; shut down</button></div>`);
     document.getElementById('mCancel').addEventListener('click', evieModalHide);
     document.getElementById('mQuit').addEventListener('click', async ()=>{
-      try { await fetch('/api/shutdown',{method:'POST',
-        headers:{'x-evie-token':TOKEN,'content-type':'application/json'},body:'{}'}); } catch(_){}
-      evieModal(`<h2>EVIE dashboard stopped</h2>`
-        +`<p>Any running computation was interrupted and the server has shut down.</p>`
-        +`<p class="side-note">Safe to close this tab.</p>`);
+      /* what the page knew before asking: a server it could not reach is not
+         one it can claim to have stopped */
+      const was = LIVEAPI.connState ? LIVEAPI.connState() : 'connected';
+      if (LIVEAPI.connGoodbye) LIVEAPI.connGoodbye();   // the drop that follows is expected
+      let outcome='stopped';
+      try { const r=await fetch('/api/shutdown',{method:'POST',
+        headers:{'x-evie-token':TOKEN,'content-type':'application/json'},body:'{}'});
+        if (r.status===401) outcome='refused'; }
+      catch(_){ if (was!=='connected') outcome='unreachable'; }   // else: it stopped mid-answer
+      evieModal(outcome==='refused'       /* an old tab must not claim to stop a new session */
+        ? `<h2>Nothing to stop here</h2>`
+          +`<p>This tab's session had already ended. The dashboard now on this port is a`
+          +` newer session, and it is still running.</p>`
+          +`<p class="side-note">Quit it from its own tab. This one can be closed.</p>`
+        : outcome==='unreachable'
+        ? `<h2>Nothing was stopped</h2>`
+          +`<p>The dashboard server was not reachable, so this tab could not ask it to`
+          +` stop. Most likely it had stopped already.</p>`
+          +`<p class="side-note">If it is still running, stop it with Ctrl-C in its terminal.`
+          +` This tab can be closed.</p>`
+        : `<h2>EVIE dashboard stopped</h2>`
+          +`<p>Any running computation was interrupted and the server has shut down.</p>`
+          +`<p class="side-note">Safe to close this tab.</p>`);
     });
   });
   if (hashFlag('quitmodal'))   // headless smoke: open the quit confirm
@@ -185,6 +219,18 @@ function evieModalHide(){ const sc=document.getElementById('modalScrim'); if(sc)
 }
 
 function inPoly(pts,x,y){let c=false;for(let i=0,j=pts.length-1;i<pts.length;j=i++){const[xi,yi]=pts[i],[xj,yj]=pts[j];if(((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi))c=!c;}return c;}
+/* Area of a closed outline (shoelace), in the units of its points. */
+function polyArea(pts){let a=0;for(let i=0,j=pts.length-1;i<pts.length;j=i++){a+=(pts[j][0]+pts[i][0])*(pts[j][1]-pts[i][1]);}return Math.abs(a)/2;}
+/* The outline under the cursor: the SMALLEST one containing it.  A shape
+   inside another (a hole, a grain inside a grain) lies inside the enclosing
+   outline too, so taking the first outline found made it unreachable. */
+function hitAt(cvId,mx,my){
+  let best=null;
+  for (const h of imgHit[cvId]||[]){
+    if ((best===null || h.area<best.area) && inPoly(h.pts,mx,my)) best=h;
+  }
+  return best;
+}
 
 /* ---------- canvas + aspect-locked viewport ---------- */
 function fit(cv){
@@ -910,6 +956,8 @@ function drawSsweep(){
   if (SW==null){ paintBanner(ctx,W,H,'loading scale sweep…',''); return; }
   if (SW.none){ paintBanner(ctx,W,H,'no scale sweep in this run',
                             'set scales in the run form and rerun'); return; }
+  if (SW.waiting){ paintBanner(ctx,W,H,'scale sweep still running…',
+                               'its plot appears here when the sweep finishes'); return; }
   const t=mmdTestIx(SW.tests);
   const m={l:52,r:74,t:14,b:30};
   const pw=W-m.l-m.r, ph=H-m.t-m.b;
@@ -1400,12 +1448,8 @@ function bindImg(cvId){
     if (cropMode[cvId]||moved>5) return;
     const r=cv.getBoundingClientRect();
     const mx=e.clientX-r.left,my=e.clientY-r.top;
-    for(const h of imgHit[cvId]||[]){
-      if (inPoly(h.pts,mx,my)){
-        if (h.sample!=null && LIVEAPI.livePinToggle) LIVEAPI.livePinToggle(keyFor(cvId), h.sample);
-        break;
-      }
-    }
+    const h=hitAt(cvId,mx,my);
+    if (h && h.sample!=null && LIVEAPI.livePinToggle) LIVEAPI.livePinToggle(keyFor(cvId), h.sample);
   });
   cv.addEventListener('mousemove',e=>{
     const R=lastRect[cvId], V=getView(cvId);
@@ -1424,8 +1468,7 @@ function bindImg(cvId){
       drawImg(cvId); return;
     }
     const mx=e.clientX-r.left,my=e.clientY-r.top;
-    let hit=null;
-    for(const h of imgHit[cvId]||[]) if (inPoly(h.pts,mx,my)){hit=h;break;}
+    const hit=hitAt(cvId,mx,my);
     const key=keyFor(cvId);
     // resolve sample identity from the boundary's global id
     let sample=null, o=null;
@@ -1683,6 +1726,13 @@ function pickClustBasis(v){
 }
 { const cb=document.getElementById('clustBasis');
   if(cb) cb.addEventListener('change',e=>pickClustBasis(e.target.value)); }
+/* A basis restored from a saved session or the URL is used only if the
+   selector offers it, so the picker always shows what the server clusters on
+   (the server refuses a basis it does not know). */
+function knownClustBasis(v){
+  const cb=document.getElementById('clustBasis');
+  return !!cb && Array.from(cb.options).some(o=>o.value===v);
+}
 /* ---------- clustering method + quick docs ----------
    Methods come from the server registry, so adding one to
    evie/engine/clustering.py surfaces it here -- with its caveat -- without
@@ -1726,7 +1776,7 @@ function showClustDocs(){
     +`<p class="side-note"><b>Scope.</b> A tangent space is Euclidean — normal `
     +`coordinates have flattened the manifold, so these methods are not `
     +`violating anything. The log map is a <i>radial isometry</i>, so distance `
-    +`from the mean is exact. Note d_Gr and ‖T‖ are radii <i>in the rank-r `
+    +`from the mean is exact. Note d_Gr and ‖gr_coords‖ are radii <i>in the rank-r `
     +`model</i> — by design: choosing r is the claim that the retained modes `
     +`carry the structure, so the radius follows that choice rather than the `
     +`full ambient tangent. What flattening distorts is `
@@ -1866,8 +1916,18 @@ function setMode(m){
   renderSupp();
   if (LIVEAPI.onModeChange) LIVEAPI.onModeChange(m);
 }
-document.getElementById('wfG2').addEventListener('click',()=>setMode('g2'));
-document.getElementById('wfMMD').addEventListener('click',()=>setMode('mmd'));
+/* The workflow buttons go through requestMode, never straight to setMode: a
+   switch with results showing clears them after the same warning a dataset
+   switch gives (owner decision UI-2c), and the live layer installs that check
+   as LIVEAPI.beforeModeChange.  setMode itself stays unguarded for internal
+   callers, such as a session load that adopts the session's workflow. */
+function requestMode(m){
+  if (m===S.mode) return;
+  if (LIVEAPI.beforeModeChange) LIVEAPI.beforeModeChange(m, ()=>setMode(m));
+  else setMode(m);
+}
+document.getElementById('wfG2').addEventListener('click',()=>requestMode('g2'));
+document.getElementById('wfMMD').addEventListener('click',()=>requestMode('mmd'));
 
 /* ---------- draw orchestration ---------- */
 function drawAll(){
@@ -1973,7 +2033,7 @@ if (hashFlag('clust')){
   const ck=hashOpt('clustk');            // headless smoke: pick k
   if (ck) S.clustK=clamp(parseInt(ck,10)||4,2,CLUST_MAX);
   const cbTok=hashOpt('clustbasis');     // headless smoke: pick basis
-  if (cbTok) S.clustBasis=cbTok;
+  if (cbTok && knownClustBasis(cbTok)) S.clustBasis=cbTok;
   document.querySelectorAll('#viewCtl button').forEach(x=>x.classList.toggle('on',x.dataset.view==='fill'));
   const fb=document.getElementById('fillBy'); fb.hidden=false; fb.value='clust';
   syncFillCtls();
@@ -2013,22 +2073,54 @@ addEventListener('load',drawAll);
    ====================================================================== */
 if (LIVE) (function(){
   const api = (path) => path + (path.includes('?')?'&':'?') + 't=' + encodeURIComponent(TOKEN);
+  /* Every request goes through here.  A request the browser could not send at
+     all (the server is gone) used to fail with the browser's own words, which
+     differ by browser ("Failed to fetch", "NetworkError when attempting to
+     fetch resource") and tell the user nothing; now it says so plainly, and
+     the header chip says what to do.  A 401 means the server on this port no
+     longer accepts this tab's key: a new session replaced the one this tab
+     belongs to (the connection section below). */
+  async function liveFetch(url, opts){
+    let r;
+    try { r = await fetch(url, opts); }
+    catch (_){ const err=new Error(connWords()); err.network=true; throw err; }
+    if (r.status===401){
+      connStale();
+      const err=new Error(connWords()); err.status=401; throw err;
+    }
+    return r;
+  }
   async function apiPost(path, body){
-    const r = await fetch(api('/api'+path), {
+    const r = await liveFetch(api('/api'+path), {
       method:'POST', headers:{'content-type':'application/json',
                               'x-evie-token':TOKEN},
       body: JSON.stringify(body||{})});
     const data = await r.json().catch(()=>({}));
-    if (!r.ok) throw new Error(data.detail || r.statusText);
+    if (!r.ok){
+      /* detail is text, or {code, message} when the page can act on it
+         (code 'exists': the write would replace a file; ask, then resend) */
+      const d = data.detail;
+      const err = new Error((d && typeof d==='object') ? (d.message||r.statusText)
+                                                       : (d||r.statusText));
+      err.status = r.status; err.detail = d;
+      throw err;
+    }
     return data;
   }
   async function apiGet(path){
-    const r = await fetch(api('/api'+path), {headers:{'x-evie-token':TOKEN}});
+    const r = await liveFetch(api('/api'+path), {headers:{'x-evie-token':TOKEN}});
     if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail||r.statusText);
     return r.json();
   }
 
   /* -- live image data: real PNG + boundaries for raw/seg views -- */
+  /* RUN_EPOCH counts run-scoped resets (resetRunState).  Every image, boundary
+     and results request notes the epoch it was sent in, and an answer that
+     arrives after a reset is dropped: it belongs to results the user has
+     already left.  Without this, a slow answer from the previous run could fill
+     a slot the reset had just emptied, and draw one dataset's contours on
+     another's image. */
+  let RUN_EPOCH=0;
   const LIVEIMG = {ready:false, byVal:{}, groups:[], pngObj:{}, bndData:{}, pending:{}};
   LIVEAPI.liveGroups = ()=> LIVEIMG.ready ? LIVEIMG.groups : null;
   LIVEAPI.liveShapeCount = (v)=> (LIVEIMG.ready && LIVEIMG.byVal[v]) ? LIVEIMG.byVal[v].n_shapes : null;
@@ -2041,13 +2133,18 @@ if (LIVE) (function(){
     if (LIVEIMG.pending[v]) return LIVEIMG.pending[v];
     const hasPng = !(LIVEIMG.byVal[v] && LIVEIMG.byVal[v].has_png===false);
     if ((LIVEIMG.pngObj[v] || !hasPng) && LIVEIMG.bndData[v]) return Promise.resolve();
+    const epoch=RUN_EPOCH, mine=()=>epoch===RUN_EPOCH;
     const pImg = !hasPng ? Promise.resolve()   // loaded session: no pixels in npz
       : new Promise(res=>{ const im=new Image();
-          im.onload=()=>{LIVEIMG.pngObj[v]=im;res();}; im.onerror=()=>res();
+          im.onload=()=>{ if (mine()) LIVEIMG.pngObj[v]=im; res(); };
+          im.onerror=()=>res();
           im.src=api('/api/store/image/'+v); });
     const pBnd = apiGet('/store/boundaries/'+v)
-      .then(d=>{LIVEIMG.bndData[v]=d;}).catch(()=>{LIVEIMG.bndData[v]={};});
-    const both = Promise.all([pImg,pBnd]).then(()=>{ LIVEIMG.pending[v]=null; drawImgs(); });
+      .then(d=>{ if (mine()) LIVEIMG.bndData[v]=d; })
+      .catch(()=>{ if (mine()) LIVEIMG.bndData[v]={}; });
+    const both = Promise.all([pImg,pBnd]).then(()=>{
+      if (!mine()) return;                 // reset meanwhile: none of this is ours
+      LIVEIMG.pending[v]=null; drawImgs(); });
     LIVEIMG.pending[v]=both; return both;
   }
   LIVEAPI.livePrefetch = (v)=> LIVEIMG.ready ? prefetch(v) : Promise.resolve();
@@ -2065,8 +2162,10 @@ if (LIVE) (function(){
     return null;
   };
   async function loadImages(){
+    const epoch=RUN_EPOCH;
     try {
       const imgs = await apiGet('/store/images');
+      if (epoch!==RUN_EPOCH) return;       // results reset while this was out
       LIVEIMG.byVal={}; LIVEIMG.pngObj={}; LIVEIMG.bndData={}; LIVEIMG.pending={};
       const byLabel={};
       for (const im of imgs){
@@ -2135,26 +2234,46 @@ if (LIVE) (function(){
     if (c==='pending') return null;
     if (c) return c;
     LIVEDATA.decisions[key]='pending';
+    const epoch=RUN_EPOCH;
     apiGet('/store/decisions'+(S.dlandScale!=null?`?scale=${S.dlandScale}`:''))
-      .then(res=>{ LIVEDATA.decisions[key]=res; syncDlandCtl(); drawDland(); })
-      .catch(e=>{ LIVEDATA.decisions[key]={err:e.message}; drawDland(); });
+      .then(res=>{ if (epoch!==RUN_EPOCH) return;
+                   LIVEDATA.decisions[key]=res; syncDlandCtl(); drawDland(); })
+      .catch(e=>{ if (epoch!==RUN_EPOCH) return;
+                  LIVEDATA.decisions[key]={err:e.message}; drawDland(); });
     return null;
   };
+  let ssweepAsk=0;     // numbers the /store/sweep requests; only the latest is kept
   LIVEAPI.liveSsweep = ()=>{
     if (!LIVEDATA.ready) return null;
     const c=LIVEDATA.ssweepData;
     if (c==='pending') return null;
     if (c) return c;
     LIVEDATA.ssweepData='pending';
+    const epoch=RUN_EPOCH, ask=++ssweepAsk;
+    /* A later run, or a later request (made when the sweep finished), answers
+       instead: an older "no sweep yet" arriving late must not replace it. */
+    const stale=()=> epoch!==RUN_EPOCH || ask!==ssweepAsk;
     apiGet('/store/sweep')
-      .then(res=>{ LIVEDATA.ssweepData=res; drawSsweep(); syncDlandCtl(); })
-      .catch(e=>{ LIVEDATA.ssweepData={none:true,msg:e.message}; drawSsweep(); });
+      .then(res=>{ if (stale()) return;
+                   LIVEDATA.ssweepData=res; drawSsweep(); syncDlandCtl(); })
+      .catch(e=>{ if (stale()) return;
+                  /* Asked before the sweep exists (a tile opened mid-run): wait
+                     for it, rather than remember "none" for the whole run.
+                     The sweep's ViewReady, or the run's end, asks again. */
+                  LIVEDATA.ssweepData = runActive ? {waiting:true}
+                                                  : {none:true,msg:e.message};
+                  drawSsweep(); });
     return null;
   };
   LIVEAPI.liveSsweepCached = ()=>{     // sweep data if (and only if) loaded OK
     const c=LIVEDATA.ssweepData;
-    return (c && c!=='pending' && !c.none) ? c : null;
+    return (c && c!=='pending' && !c.none && !c.waiting) ? c : null;
   };
+  /* Forget a stored sweep answer and draw the tile again, so it asks anew. */
+  function refetchSsweep(){
+    LIVEDATA.ssweepData=null;
+    drawSsweep(); syncDlandCtl();
+  }
   function resetLiveData(){
     LIVEDATA.ready=false; LIVEDATA.samples=[]; LIVEDATA.byId={};
     LIVEDATA.spectrum=null; LIVEDATA.rmse=null;
@@ -2184,17 +2303,20 @@ if (LIVE) (function(){
   let witPickSeq=0;
   LIVEAPI.livePickWitR = async (r)=>{
     if (!LIVEDATA.ready) return;
-    const seq=++witPickSeq, load=LIVEDATA._loadSeq;
+    const seq=++witPickSeq, load=LIVEDATA._loadSeq, epoch=RUN_EPOCH;
     try {
       const w=await apiGet('/store/witness?r='+encodeURIComponent(r));
-      if (seq!==witPickSeq || load!==LIVEDATA._loadSeq) return;   // superseded
+      if (seq!==witPickSeq || load!==LIVEDATA._loadSeq
+          || epoch!==RUN_EPOCH) return;                          // superseded
       applyWitness(w);
     } catch(e){ llog('warn', `witness at r = ${r} unavailable: ${e.message}`); }
     syncWitCtl(); drawAll();
   };
   async function loadData(){
+    const epoch=RUN_EPOCH, stale=()=>epoch!==RUN_EPOCH;
     try {
       const st = await apiGet('/store/samples?k=8');
+      if (stale()) return;                 // results reset while this was out
       /* spectrum / rmse / rmse_hist are g2-only quantities: optional (mmd runs
          lack them).  karcher mean shape exists for both, but its convergence
          trace only for g2. */
@@ -2207,6 +2329,7 @@ if (LIVE) (function(){
       // otherwise appear to "not render" until the sweep finished).
       const [sp, sm, kar] = await Promise.all(
         [opt('/store/spectrum'), opt('/store/summary'), opt('/store/karcher')]);
+      if (stale()) return;
       const n = st.idx.length, rows=[];
       for (let k=0;k<n;k++){
         const t=((st.t&&st.t[k])||[]).slice(); while(t.length<4) t.push(0);
@@ -2240,7 +2363,7 @@ if (LIVE) (function(){
       // (possibly costly) mmd dimension sweep never blocks rendering; a newer
       // run supersedes this via the load sequence guard.
       Promise.all([opt('/store/rmse_curve'), opt('/store/rmse_hist')]).then(([rcB,rhB])=>{
-        if (LIVEDATA._loadSeq!==myLoad) return;
+        if (LIVEDATA._loadSeq!==myLoad || stale()) return;
         LIVEDATA.rmse = rcB?{dims:rcB.dims, mean:rcB.mean, max:rcB.max}:null;
         LIVEDATA.rmseHist = rhB||null;
         drawAll();
@@ -2289,16 +2412,19 @@ if (LIVE) (function(){
   LIVEAPI.liveNeedClusters = function(){
     if (LIVEDATA.clusters || LIVEDATA.clustPending || !LIVEDATA.ready) return;
     LIVEDATA.clustPending=true;
+    const epoch=RUN_EPOCH;
     apiGet('/store/clusters?k='+S.clustK+'&basis='+S.clustBasis+'&r='+rSel
            +'&method='+encodeURIComponent(S.clustMethod)).then(res=>{
+      if (epoch!==RUN_EPOCH) return;     // results reset meanwhile
       LIVEDATA.clusters=res.labels;
       LIVEDATA.samples.forEach(o=>{ o.clust=res.labels[o.gid]; });
       LIVEDATA.clustPending=false;
       if (LIVEAPI.renderClustLegend) LIVEAPI.renderClustLegend();   // reflect actual n_clusters
       drawAll();
-      const bLabel={joint:'(d_Gr, d_SPD)',spd:'d_SPD',gr:'d_Gr',t:`T (≤r=${rSel})`,s:'S'}[res.basis]||res.basis;
+      const bLabel={joint:'(d_Gr, d_SPD)',spd:'d_SPD',gr:'d_Gr',gr_coords:`gr_coords (≤r=${rSel})`,spd_coords:'spd_coords'}[res.basis]||res.basis;
       llog('ok', `clustered into ${res.n_clusters} groups over ${bLabel}`);
-    }).catch(e=>{ LIVEDATA.clustPending=false;
+    }).catch(e=>{ if (epoch!==RUN_EPOCH) return;
+                  LIVEDATA.clustPending=false;
                   llog('warn','clustering failed: '+e.message); });
   };
   /* cluster-count control changed k: drop the cached labels and refetch */
@@ -2313,12 +2439,14 @@ if (LIVE) (function(){
     const key = r+':'+need.join(',');
     if (LIVEDATA.reconPending[key]) return;
     LIVEDATA.reconPending[key]=true;
+    const epoch=RUN_EPOCH;
     apiGet(`/store/reconstruct?ids=${need.join(',')}&r=${r}`).then(res=>{
+      if (epoch!==RUN_EPOCH) return;     // results reset meanwhile
       const tgt = LIVEDATA.recon[r] || (LIVEDATA.recon[r]={});
       for (const k in res) tgt[+k]=res[k];
       LIVEDATA.reconPending[key]=false;
       drawImgs(); drawPins();            // pinned cards pick up new geometry
-    }).catch(()=>{ LIVEDATA.reconPending[key]=false; });
+    }).catch(()=>{ if (epoch===RUN_EPOCH) LIVEDATA.reconPending[key]=false; });
   }
   LIVEAPI.ensureReconVisible = function(cvId){
     const bd=LIVEIMG.bndData[keyFor(cvId)]; if(!bd) return;
@@ -2338,13 +2466,15 @@ if (LIVE) (function(){
     if (!need.length){ drawPins(); return; }
     if (probeBusy) return;
     probeBusy=true;
+    const epoch=RUN_EPOCH;
     apiGet(`/store/reconstruct?ids=${need.join(',')}&r=${r}`).then(res=>{
+      if (epoch!==RUN_EPOCH) return;     // results reset (and probeBusy with them)
       const tgt=LIVEDATA.recon[r]||(LIVEDATA.recon[r]={});
       for (const k in res) tgt[+k]=res[k];
       probeBusy=false;
       drawPins();
       if (cardR()!==r) LIVEAPI.probeRecon();   // probe moved meanwhile: chase it
-    }).catch(()=>{ probeBusy=false; });
+    }).catch(()=>{ if (epoch===RUN_EPOCH) probeBusy=false; });
   };
   LIVEAPI.liveMeta = (v)=> LIVEIMG.byVal[v];
   /* fires when the run dimensionality is set at data load (rSel is locked
@@ -2634,7 +2764,7 @@ if (LIVE) (function(){
           ctx.fillStyle=css('--heading'); ctx.font='9px '+css('--font-mono');
           ctx.fillText('◉',px-3,py+3);
         }
-        imgHit[cvId].push({pts:screen, sample:sid, o});
+        imgHit[cvId].push({pts:screen, sample:sid, o, area:polyArea(screen)});
       }
       if ((view==='sst'||view==='fill') && LIVEAPI.ensureReconVisible)
         LIVEAPI.ensureReconVisible(cvId);
@@ -2826,19 +2956,43 @@ if (LIVE) (function(){
   /* -- run lifecycle -- */
   let runActive=false, curWorkflow='g2image';
   let hasResults=false, saved=false;
+  let SAVED_PATH=null;   // where the shown results are on disk, once saved or loaded
   LIVEAPI.liveStatus = ()=>({running:runActive, hasResults, saved});
   LIVEAPI.liveImgReady = ()=> LIVEIMG.ready;
   LIVEAPI.liveDataReady = ()=> LIVEDATA.ready;
-  function onRunStarted(ev){
-    runActive=true; curWorkflow=ev.workflow;
-    hasResults=false; saved=false;
-    RUN_BASELINE=formSig(); markFormDirty();   // snapshot launched params; button back to "run"
-    LIVEIMG.ready=false;                 // panels show waiting banners
-    resetLiveData();                     // clear stale samples/spectrum/recon
+  /* ONE reset for everything that belongs to the shown run.  Every transition
+     that leaves the shown results behind calls it: a run
+     start, clear, a dataset switch, a workflow switch, a session load.  Nothing
+     else clears run state piecemeal, so a field the next view must not inherit
+     cannot be forgotten in one of five places; that is how one dataset's
+     results used to survive into another's view.
+     Kept on purpose: preferences (theme, colormaps, dimming, tile layout, panel
+     sizes, the fill and cluster choices) and the dataset choice, which
+     resetDatasetState() owns.  Bumping RUN_EPOCH makes every request still in
+     flight drop its answer. */
+  function resetRunState(){
+    RUN_EPOCH++;
+    hasResults=false; saved=false; SAVED_PATH=null;
+    LIVEIMG.ready=false; LIVEIMG.byVal={}; LIVEIMG.pngObj={};
+    LIVEIMG.bndData={}; LIVEIMG.pending={}; LIVEIMG.groups=[];
+    S.g2img=null; S.mmdA=null; S.mmdB=null;
+    S.witCol=0; S.hover={canvas:null, sample:null};
+    resetLiveData();                     // samples, spectrum, recon, decisions, sweep
     clearLivePins();
+    for (const o of [pinSize, pinZoom, view, cropRect, cropMode, imgHit, lastRect])
+      for (const k of Object.keys(o)) delete o[k];
+    rProbe=null; probeBusy=false;
+    P.sweepK=1; P.sweepT=0;
+    RUN_BASELINE=null;
     logEl.innerHTML='';
-    buildStageHUD(ev.workflow);
+    stageRun.hidden=true; stageRun.innerHTML='';
     setPills(false);
+  }
+  function onRunStarted(ev){
+    resetRunState();                     // the previous run's state, all of it
+    runActive=true; curWorkflow=ev.workflow;
+    RUN_BASELINE=formSig(); markFormDirty();   // snapshot launched params; button back to "run"
+    buildStageHUD(ev.workflow);
     setLoading('#stageWrap', true);
     setLoading('#suppRow', true);
     chipState(`${esc(ev.workflow)} · running`, true);
@@ -2847,7 +3001,7 @@ if (LIVE) (function(){
     refreshActBtn();
     drawAll();                           // repaint everything as banners NOW
   }
-  /* After a saved set runs, record the segmentation it was analysed with, so
+  /* After a saved set runs, record the segmentation it was analyzed with, so
      reopening it later restores those settings rather than reverting to
      defaults.  Membership is never touched.  Best-effort: a failure here must
      never affect a completed run, so it only logs. */
@@ -2865,6 +3019,10 @@ if (LIVE) (function(){
   }
   function onTerminal(kind, ev){
     runActive=false;
+    /* a Scale sweep tile still waiting for a sweep that never came (the run
+       had no scales, failed or was cancelled) asks once more, now that the
+       answer is final */
+    if (LIVEDATA.ssweepData && LIVEDATA.ssweepData.waiting) refetchSsweep();
     resetCancelState();   // drop any pending escalation timer
     finishActiveLine(kind==='RunCompleted');
     setLoading('#stageWrap', false);
@@ -2877,7 +3035,7 @@ if (LIVE) (function(){
       chipState(`✓ ${esc(curWorkflow)} · finished — results ready`, false);
       llog('ok', 'run complete — all results loaded (use 🗑 clear results to reset)');
       setPills(true);
-      persistSavedSetSeg();   // the set remembers how it was just analysed
+      persistSavedSetSeg();   // the set remembers how it was just analyzed
     }
     else if (kind==='RunFailed'){ chipState(`✕ ${esc(curWorkflow)} · failed`, false);
       llog('err', ev.error||'run failed'); }
@@ -2890,6 +3048,18 @@ if (LIVE) (function(){
   }
 
   /* -- event dispatch -- */
+  /* An error while applying an event used to vanish (the socket handler caught
+     and ignored it), so a page could miss a run's start and keep showing
+     "finished" while the server ran it.  A thrown error here is a dashboard
+     bug: report it, once per kind of event, and carry on with the next. */
+  const DISPATCH_FAILED=new Set();
+  function dispatchFailed(ev, e){
+    console.error(`evie: could not apply a ${ev.type} event`, e);
+    if (DISPATCH_FAILED.has(ev.type)) return;
+    DISPATCH_FAILED.add(ev.type);
+    llog('err', `dashboard error while applying ${ev.type}: ${(e&&e.message)||e}`
+      +' (details in the browser console); the view may not match the run');
+  }
   let pendingRequest=null;
   function dispatch(ev){
     switch(ev.type){
@@ -2915,6 +3085,15 @@ if (LIVE) (function(){
         unlockView(ev.view);
         if (ev.view==='boundaries') loadImages();
         if (ev.view==='distances') loadData();   // g2: samples/spectrum/rmse
+        if (ev.view==='sweep'){
+          /* The scale sweep is done: show its plot, and say where it is.  A
+             Scale sweep tile opened earlier holds the answer it got before
+             the sweep existed, so it is told to ask again. */
+          if (!suppList.includes('ssweep')){
+            LIVEDATA.ssweepData=null; suppList.push('ssweep'); setSuppFold(false);
+          } else refetchSsweep();
+          llog('ok', 'scale sweep ready — its plot is in the plot row (Scale sweep)');
+        }
         break;
       case 'InputRequest':
         pendingRequest=ev;
@@ -2987,15 +3166,176 @@ if (LIVE) (function(){
     convBlock=null;
   }
 
-  /* -- WebSocket with reconnect-resume -- */
+  /* -- the connection to the dashboard server --
+     The page used to retry every 1.2 s, forever and silently, and every
+     request it made meanwhile failed with the browser's own words ("Failed to
+     fetch", "NetworkError when attempting to fetch resource") as a red error
+     in the pipeline log, on a page that otherwise looked healthy.  A reviewer
+     met that after stopping servers with Ctrl-C and starting new sessions,
+     with old tabs left open.  Now:
+       - a chip in the header appears whenever the page is not connected, and
+         a click on it says what to do;
+       - the log says so once when the connection drops, once if the server
+         stays away, and once when it is back;
+       - retries back off (1, 2, 4 ... 30 s), and run at once when the tab is
+         shown again or the network returns;
+       - after each drop the page asks the server whether it still accepts
+         this tab's key (/api/health).  A 401 means a NEW session holds the
+         port, and retrying cannot help: the page says which tab to use, and
+         stops.  The socket alone cannot tell: ws.py refuses a wrong key
+         before accepting the handshake, and a browser then reports code
+         1006, the same as a dead server, never the 4401 the server sends;
+       - Quit's shutdown is deliberate: nothing is retried or warned after it.
+     A reconnect to the same server replays the run's whole history (ws.py).
+     The page applies only the events it missed: replaying all of them would
+     start the run over on screen (RunStarted resets the view), losing the log,
+     the pins and the zoom. */
   let ws=null;
-  function connect(){
-    const proto = location.protocol==='https:'?'wss':'ws';
-    ws = new WebSocket(`${proto}://${location.host}/ws?t=${encodeURIComponent(TOKEN)}`);
-    ws.onmessage = (m)=>{ try{ dispatch(JSON.parse(m.data)); }catch(_){} };
-    ws.onclose = ()=>{ if (!ws._bye) setTimeout(connect, 1200); };
-    ws.onerror = ()=>{ try{ ws.close(); }catch(_){} };
+  const CONN = {state:'connecting', tries:0, timer:null, ever:false,
+                dropped:false, away:false, bye:false};
+  const SEEN = {run:null, n:0};   // the run on screen; how many of its events are applied
+  const connChip=document.createElement('button');
+  connChip.type='button'; connChip.className='chip conn'; connChip.hidden=true;
+  connChip.title='The connection to the dashboard server: click for what to do';
+  connChip.addEventListener('click', ()=>connExplain());
+  const chipsEl=document.querySelector('.hdr-chips');
+  if (chipsEl) chipsEl.prepend(connChip);
+  function connShow(state){
+    CONN.state=state;
+    const look = state==='reconnecting' ? ['⟳ reconnecting…','warn']
+               : state==='lost' ? ['● server not reachable','err']
+               : state==='stale' ? [CONN.ever ? '● session ended' : '● no session key','err']
+               : null;                  // connected (or still connecting): no chip
+    connChip.hidden=!look;
+    if (look){ connChip.textContent=look[0]; connChip.className='chip conn '+look[1]; }
   }
+  function connExplain(){
+    const body = CONN.state==='stale' && CONN.ever
+      ? `<p>This tab's dashboard session has ended. The server now on this port is a`
+        +` new session, with a new key, and it does not accept this tab.</p>`
+        +`<p class="side-note">Use the tab the new session opened, or the address it`
+        +` printed in its terminal. This tab can be closed.</p>`
+      : CONN.state==='stale'
+      ? `<p>This page was opened without its session's key, so the dashboard server`
+        +` does not accept it.</p>`
+        +`<p class="side-note">Open the address the dashboard printed in its terminal,`
+        +` or use the tab it opened.</p>`
+      : CONN.state==='lost'
+      ? `<p>The dashboard server is not answering. Usually it was stopped: Ctrl-C in`
+        +` its terminal, or the terminal was closed.</p>`
+        +`<p class="side-note">Start it again with <code>python -m evie.gui</code> and use`
+        +` the tab it opens. Over an SSH tunnel, reconnect the tunnel. This tab keeps`
+        +` trying, and reconnects by itself if the same server comes back.</p>`
+      : `<p>The connection to the dashboard server dropped. Reconnecting…</p>`;
+    evieModal(`<h2>Dashboard server</h2>${body}`
+      +`<div class="modal-actions"><button id="connOk">close</button></div>`);
+    document.getElementById('connOk').addEventListener('click', evieModalHide);
+  }
+  /* what a failed request says, instead of the browser's own words */
+  function connWords(){
+    return CONN.state!=='stale' ? 'the dashboard server is not reachable (see the header)'
+         : CONN.ever ? "this tab's dashboard session has ended (see the header)"
+         : "this page does not have the dashboard session's key (see the header)";
+  }
+  /* the server on this port refuses this tab's key: nothing here can work again */
+  function connStale(){
+    if (CONN.bye || CONN.state==='stale') return;
+    clearTimeout(CONN.timer);
+    connShow('stale');
+    llog('warn', CONN.ever
+      ? "this tab's dashboard session has ended: a new session is running on this"
+        +" port. Use the tab it opened, or the address it printed."
+      : "this page was opened without its session's key: open the address the"
+        +" dashboard printed in its terminal.");
+    connExplain();
+  }
+  /* Does the server on this port answer, and does it still accept this tab's key? */
+  function connProbe(){
+    const ctl=new AbortController(), t=setTimeout(()=>ctl.abort(), 5000);
+    return fetch(api('/api/health'), {headers:{'x-evie-token':TOKEN},
+                                      cache:'no-store', signal:ctl.signal})
+      .then(r=> r.status===401 ? 'refused' : 'answering')
+      .catch(()=> 'down')
+      .finally(()=> clearTimeout(t));
+  }
+  function connRetry(){
+    if (CONN.bye || CONN.state==='stale') return;
+    clearTimeout(CONN.timer);
+    const delay=Math.min(30000, 1000*Math.pow(2, CONN.tries));
+    CONN.tries++;
+    CONN.timer=setTimeout(connect, delay);
+    /* refused for about 7 s (retries at 1, 2 and 4 s): gone, not blinking */
+    if (CONN.tries>=4 && !CONN.away){
+      CONN.away=true;
+      connShow('lost');
+      llog('warn', 'the dashboard server is not reachable. If it was stopped, start'
+        +' it again (python -m evie.gui) and use the tab it opens.');
+    } else if (!CONN.away) connShow('reconnecting');
+  }
+  function connect(){
+    if (CONN.bye || CONN.state==='stale') return;
+    const proto = location.protocol==='https:'?'wss':'ws';
+    const sock = new WebSocket(`${proto}://${location.host}/ws?t=${encodeURIComponent(TOKEN)}`);
+    ws = sock;                     // handlers of an older socket stand down
+    let first=true, skip=0;
+    sock.onopen = ()=>{
+      if (sock!==ws) return;
+      const back=CONN.dropped;
+      CONN.tries=0; CONN.dropped=false; CONN.away=false;
+      connShow('connected');
+      if (back) llog('ok', 'reconnected to the dashboard server');
+      else if (!CONN.ever) llog('', 'connected to the dashboard server; run a workflow to populate views');
+      CONN.ever=true;
+    };
+    sock.onmessage = (m)=>{
+      if (sock!==ws) return;
+      let ev; try { ev=JSON.parse(m.data); } catch(_){ return; }
+      /* The backlog starts with its run's RunStarted.  For the run already
+         on screen, skip the events this page has applied; the rest are what
+         it missed while away. */
+      if (first){
+        first=false;
+        if (ev.type==='RunStarted' && SEEN.run!==null && String(ev.run_id||'')===SEEN.run)
+          skip=SEEN.n;
+      }
+      if (skip>0){ skip--; return; }
+      try { dispatch(ev); } catch (e){ dispatchFailed(ev, e); }
+      if (ev.type==='RunStarted'){ SEEN.run=String(ev.run_id||''); SEEN.n=0; }
+      SEEN.n++;
+    };
+    sock.onclose = (ev)=>{
+      /* who closed it, and why: the first question when a connection drops */
+      console.info(`evie: connection closed (code ${ev.code}${ev.reason?', '+ev.reason:''})`);
+      if (sock!==ws || CONN.bye) return;
+      if (!CONN.away) connShow('reconnecting');
+      connProbe().then(st=>{
+        if (sock!==ws || CONN.bye) return;        // a newer attempt took over
+        if (st==='refused'){ connStale(); return; }
+        if (!CONN.dropped){
+          CONN.dropped=true;
+          llog('warn', CONN.ever ? 'lost the connection to the dashboard server; reconnecting…'
+                                 : 'cannot reach the dashboard server yet; retrying…');
+        }
+        connRetry();
+      });
+    };
+    sock.onerror = ()=>{ try{ sock.close(); }catch(_){} };
+  }
+  /* back in view, or the network is back: try now rather than at the backoff */
+  function connNow(){
+    if (CONN.bye || CONN.state==='connected' || CONN.state==='stale') return;
+    if (ws && ws.readyState===0) return;       // one attempt at a time
+    clearTimeout(CONN.timer); CONN.tries=0; connect();
+  }
+  document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) connNow(); });
+  window.addEventListener('online', connNow);
+  /* Quit asks the server to stop: everything after that is expected.  The chip
+     keeps what it shows: "server not reachable" or "session ended" stay true. */
+  LIVEAPI.connState = ()=> CONN.state;
+  LIVEAPI.connGoodbye = ()=>{
+    CONN.bye=true; clearTimeout(CONN.timer);
+    try { if (ws) ws.close(); } catch(_){}
+  };
   connect();
 
   /* -- help: the corpus in evie.help, the same pages as the TUI's [?] menu and
@@ -3003,7 +3343,9 @@ if (LIVE) (function(){
         are built here with createElement/textContent only, so no page text is
         ever interpreted as markup. -- */
   async function helpGet(path){
-    const r = await fetch(api('/api/help'+path), {headers:{'x-evie-token':TOKEN}});
+    let r;
+    try { r = await liveFetch(api('/api/help'+path), {headers:{'x-evie-token':TOKEN}}); }
+    catch (e){ return {ok:false, status:0, data:{detail:e.message}}; }   // no server
     const data = await r.json().catch(()=>({}));
     return {ok:r.ok, status:r.status, data};
   }
@@ -3155,6 +3497,7 @@ if (LIVE) (function(){
     const key=rest.join(' ');
     const r=await helpGet('/page/'+encodeURIComponent(key)+(full?'?full=true':''));
     if (r.ok) return helpShow(helpPage(r.data));
+    if (!r.status) return termOut('help unavailable: '+r.data.detail, 'tl-err');
     const d=r.data.detail||{};
     const box=hEl('div','tl-help');
     box.appendChild(hEl('div','tl-err', d.message || `no help topic "${key}"`));
@@ -3254,7 +3597,7 @@ if (LIVE) (function(){
   /* action button: cancel while running, clear-results (with unsaved-results
      warning, TUI-style save offer) when idle with results */
   const actBtn=document.querySelector('.cancel');
-  /* declared before refreshActBtn reads it: `let` has no hoisted initialiser,
+  /* declared before refreshActBtn reads it: `let` has no hoisted initializer,
      so an early refresh would hit the temporal dead zone */
   let cancelPending=false, cancelTimer=null;
   function refreshActBtn(){
@@ -3273,7 +3616,7 @@ if (LIVE) (function(){
     try {
       /* dashboard workspace state travels in the npz (ignored by the CLI) */
       const res=await apiPost('/save',{dashboard:gatherDashboardState()});
-      saved=true;
+      saved=true; SAVED_PATH=res.path;
       llog('ok', `results saved → ${res.path} (${res.size_mb} MB, incl. workspace state)`);
       termOut(`saved: ${res.path}`);
       refreshActBtn();
@@ -3281,22 +3624,55 @@ if (LIVE) (function(){
       return true;
     } catch(e){ llog('err','save failed: '+e.message); return false; }
   }
-  async function doClear(){
+  /* Drop the shown results on the server AND here, then repaint as waiting
+     banners.  The server half matters: without it, the image and boundary
+     routes would still answer with the old run. Returns false (and changes
+     nothing) if the server refused, e.g. because a run is active. */
+  async function clearResults(note){
     try { await apiPost('/clear',{}); }
-    catch(e){ llog('err','clear failed: '+e.message); return; }
-    hasResults=false; saved=false;
-    LIVEIMG.ready=false; LIVEIMG.byVal={}; LIVEIMG.pngObj={};
-    LIVEIMG.bndData={}; LIVEIMG.pending={}; LIVEIMG.groups=[];
-    resetLiveData();
-    clearLivePins();
-    Object.keys(cropRect).forEach(k=>cropRect[k]=null);
-    logEl.innerHTML='';
-    stageRun.hidden=true; stageRun.innerHTML='';
-    setPills(false);
+    catch(e){ llog('err','clear failed: '+e.message); return false; }
+    resetRunState();
     chipState('idle — pick a dataset &amp; press run', false);
-    llog('', 'results cleared');
+    llog('', note);
     refreshActBtn();
     buildStage(); renderSupp(); drawAll();   // repaint as waiting banners
+    return true;
+  }
+  async function doClear(){ await clearResults('results cleared'); }
+  /* Leaving the shown results (a dataset or workflow switch) clears them
+     (owner decisions UI-2, UI-2b, UI-2c, 2026-11-19):
+       - nothing shown: carry on;
+       - a run in progress: refuse, and say how to stop it;
+       - saved: no question, nothing is lost; the log says where they are;
+       - unsaved: ask: save & <what> / discard & <what> / cancel.
+     `proceed` runs only once the results are gone. */
+  function leaveResults(what, proceed){
+    if (runActive){
+      termOut(`a run is in progress: press ✕ cancel run before you ${what}`);
+      return;
+    }
+    if (!hasResults){ proceed(); return; }
+    if (saved){
+      const where = SAVED_PATH ? ` (saved in ${SAVED_PATH})` : ' (they were saved)';
+      clearResults(`results cleared${where}`).then(ok=>{ if (ok) proceed(); });
+      return;
+    }
+    evieModal(`<h2>${esc(what.charAt(0).toUpperCase()+what.slice(1))}?</h2>`
+      +`<p class="warn-line">⚠ The results on screen are not saved. They are cleared when you ${esc(what)}.</p>`
+      +`<div class="modal-actions"><button id="lvSave">save &amp; ${esc(what)}</button>`
+      +`<button id="lvDiscard" class="danger">discard &amp; ${esc(what)}</button>`
+      +`<button id="lvCancel">cancel</button></div>`);
+    document.getElementById('lvSave').addEventListener('click', async ()=>{
+      evieModalHide();
+      if (!await doSave()) return;        // the save failed: keep the results
+      const where = SAVED_PATH ? ` (saved in ${SAVED_PATH})` : ' (saved)';
+      if (await clearResults(`results cleared${where}`)) proceed();
+    });
+    document.getElementById('lvDiscard').addEventListener('click', async ()=>{
+      evieModalHide();
+      if (await clearResults('results discarded')) proceed();
+    });
+    document.getElementById('lvCancel').addEventListener('click', evieModalHide);
   }
   /* one modal idiom for every confirmation (plan A3 — quit, load-guard and
      clear all use evieModal; the old sidebar confirm-bar is retired) */
@@ -3643,7 +4019,7 @@ if (LIVE) (function(){
   }
 
   /* A saved set is self-describing: it stores the segmentation each ensemble
-     was analysed with, so reopening it restores those settings instead of
+     was analyzed with, so reopening it restores those settings instead of
      silently reverting to defaults.  Falls back to the normal .evierc pre-fill
      when the set predates stored settings. */
   async function prefillFromSavedSet(path){
@@ -3753,11 +4129,9 @@ if (LIVE) (function(){
           ev.stopPropagation();          // browsing must not select the dataset
           browseDataset(d.path, d.name);
         });
-        btn.addEventListener('click',()=>{
-          if (unusable){ termOut(`${d.name}: single group — a two-sample test `
-            +`needs two. Use "build custom ensembles" to combine directories.`);
-            return; }
-          const changed = LIVE_STATE.dataset && LIVE_STATE.dataset!==d.path;
+        /* choose this dataset: the sidebar, the header and everything
+           dataset-scoped follow it */
+        const choose=()=>{
           const wasSame = LIVE_STATE.dataset===d.path;
           LIVE_STATE.dataset=d.path;
           LIVE_STATE.groups=d.groups||[];
@@ -3768,34 +4142,35 @@ if (LIVE) (function(){
              directory is. */
           LIVE_STATE.modality=d.modality||'grayscale';
           segChipUpdate();          /* modality changes what the chip should say */
-          /* ensembles belong to the dataset, so a switch must not carry the
-             previous dataset's choice over (same rule as per-label seg) */
-          if (changed || !wasSame){ FORM.group_a=''; FORM.group_b=''; }
           sec.querySelectorAll('.side-item').forEach(b=>b.classList.remove('active'));
           btn.classList.add('active');
           hdrDs.textContent=d.name+'/';
           termOut(`dataset: ${d.name} — ${d.n_images} images` +
             (d.groups.length>=2?` (${d.groups.join(', ')})`:''));
-          if (changed && hasResults){
-            termOut(`note: displayed results are from the previous run — press ▶ run to analyze ${d.name} (or 🗑 clear results)`);
-            /* the image viewer showing another dataset's pixels under the
-               new dataset's name is misleading: drop the
-               cached image layer so the panels show waiting banners.  Kept:
-               bndData (pinned cards stay coherent) and the plot data (the
-               provenance note above covers them until the rerun). */
-            LIVEIMG.ready=false; LIVEIMG.pngObj={};
-            buildStage(); drawImgs();
-          }
           /* pre-fill only on an actual dataset switch: re-clicking the active
              dataset must not silently revert hand-tuned form values */
           if (!wasSame){
-            FORM.perSub=false; FORM.perLbl={};   /* per-label states are keyed by
-                                                    THIS dataset's subdir names */
+            resetDatasetState();                 /* groups, per-label seg, crop:
+                                                    all keyed by THIS dataset */
             buildRunForm(S.mode);                /* per-subdir toggle availability
                                                     follows the new groups */
             if (d.saved_set) prefillFromSavedSet(d.path);
             else prefillFromConfig(d.path);
           }
+        };
+        btn.addEventListener('click',()=>{
+          if (unusable){ termOut(`${d.name}: single group — a two-sample test `
+            +`needs two. Use "build custom ensembles" to combine directories.`);
+            return; }
+          /* another dataset's results are cleared before this one is chosen,
+             after a warning if they are unsaved (UI-2, 2b).  The old behavior,
+             keeping them on screen under a "from the previous run" note, is
+             what let one dataset's results show under another's name. */
+          if (LIVE_STATE.dataset!==d.path){   // (also: a loaded session, no dataset)
+            leaveResults(`switch to ${d.name}`, choose);
+            return;
+          }
+          choose();
         });
         row.appendChild(btn); row.appendChild(eye);
         sec.appendChild(row);
@@ -3814,8 +4189,8 @@ if (LIVE) (function(){
         const first=sec.querySelector('.side-item'); if(first) first.click();
         setTimeout(()=>openConfigExport(), 400);
       }
-      if (hashFlag('dsswitch')){    // headless smoke: dataset switch clears the
-        const items=sec.querySelectorAll('.side-item');   // stale image layer (6d)
+      if (hashFlag('dsswitch')){    // headless smoke: a dataset switch clears the
+        const items=sec.querySelectorAll('.side-item');   // results (gui-rework P1)
         if (items.length>=2){
           items[0].click();
           setTimeout(()=>items[1].click(), 400);
@@ -3940,11 +4315,9 @@ if (LIVE) (function(){
     try {
       setLoading('#stageWrap', true); setLoading('#suppRow', true);
       const meta=await apiPost('/load',{path:s.path});
+      resetRunState();                      // the previous results, all of them
       hasResults=true; saved=true;          // it IS the on-disk copy
-      RUN_BASELINE=null;
-      clearLivePins(); resetLiveData();
-      LIVEIMG.ready=false; LIVEIMG.byVal={}; LIVEIMG.pngObj={};
-      LIVEIMG.bndData={}; LIVEIMG.pending={};
+      SAVED_PATH=s.path;
       const mode = meta.workflow==='mmd_g2_image' ? 'mmd' : 'g2';
       if (S.mode!==mode) setMode(mode);
       logEl.innerHTML='';
@@ -3974,7 +4347,7 @@ if (LIVE) (function(){
     if (db.view) S.view=db.view;
     if (db.fillBy) S.fillBy=db.fillBy;
     if (db.clustK) S.clustK=db.clustK;
-    if (db.clustBasis) S.clustBasis=db.clustBasis;
+    if (db.clustBasis && knownClustBasis(db.clustBasis)) S.clustBasis=db.clustBasis;
     if (db.witCol!=null) S.witCol=db.witCol;
     if (db.dlandScale!=null) S.dlandScale=db.dlandScale;
     if (db.cmap) for (const k in S.cmap)
@@ -4102,7 +4475,7 @@ if (LIVE) (function(){
     /* EBSD: an orientation map carries a crystal orientation per point, not an
        intensity, so the grayscale methods are meaningless on it.  The method
        selector and method-parameter block are replaced rather than merely
-       disabled — a greyed-out control still reads as "this applies here". */
+       disabled — a grayed-out control still reads as "this applies here". */
     if (isEbsd()){
       let rows=`<div class="form-sub">${esc(title)} · orientation map</div>`;
       rows+=fld('misorientation_threshold',pfx+'misor',st.misorientation_threshold)
@@ -4283,6 +4656,10 @@ if (LIVE) (function(){
   /* the dataset list is mode-dependent now (single-group datasets are dimmed
      in mmd, and the custom-ensemble button is mmd-only), so it must rebuild */
   LIVEAPI.onModeChange = (m)=>{ buildRunForm(m); loadDatasets(); };
+  /* results belong to a dataset AND a workflow: switching the workflow clears
+     them after the dataset switch's warning (UI-2c) */
+  LIVEAPI.beforeModeChange = (m, go)=>
+    leaveResults(`switch to ${m==='mmd' ? 'mmdG2Image' : 'G2Image'}`, go);
 
   /* ---------- config export: dial in on the dashboard, run headless (HPC) ----------
      Opens an overlay listing exactly which settings will be written, editable,
@@ -4331,6 +4708,7 @@ if (LIVE) (function(){
       +`--config &lt;file&gt; --dir &lt;data&gt;</code> runs it unattended, wherever the `
       +`data lives (HPC). The data path itself is not stored.</p>`+carriedNote
       +`<div class="cfg-rows">${rows}</div>`
+      +`<p class="warn-line" id="cfgExists" hidden></p>`
       +`<p class="warn-line" id="cfgErr" hidden></p>`
       +`<details class="cfg-prev"><summary>file preview (exact TOML)</summary><pre id="cfgToml">…</pre></details>`
       +`<div class="modal-actions"><button id="cfgCancel">cancel</button>`
@@ -4360,6 +4738,25 @@ if (LIVE) (function(){
       });
       return Object.assign(b,{profile, path});
     };
+    /* Writing over an existing .evierc updates it (its other profiles are
+       kept, its [run] table is replaced), so it takes the user's say-so.  The
+       preview reports whether the file exists; the button then reads
+       "update", and only that click sends overwrite.  A file that appeared
+       after the preview comes back as 409 'exists' and is handled the same. */
+    const writeBtn=document.getElementById('cfgWrite');
+    let replaceOk=false;
+    const markExists=(exists, msg)=>{
+      replaceOk=!!exists;
+      const note=document.getElementById('cfgExists');
+      if (note){
+        note.textContent = exists ? '⚠ '+(msg||'This file already exists. Writing '
+          +'updates it: its other profiles are kept, and its [run] table (the '
+          +'headless run it describes) is replaced.') : '';
+        note.hidden=!exists;
+      }
+      if (writeBtn) writeBtn.textContent = exists ? '⬇ update existing .evierc'
+                                                  : '⬇ write .evierc';
+    };
     const preview=async()=>{
       const err=document.getElementById('cfgErr'), pre=document.getElementById('cfgToml');
       try {
@@ -4367,20 +4764,29 @@ if (LIVE) (function(){
         const res=await apiPost('/export_config', body);
         if (pre) pre.textContent=res.toml;
         if (err) err.hidden=true;
+        markExists(res.exists);
         return true;
-      } catch(e){ if(err){err.textContent='⚠ '+e.message; err.hidden=false;} return false; }
+      } catch(e){
+        markExists(false);
+        if(err){err.textContent='⚠ '+e.message; err.hidden=false;}
+        return false;
+      }
     };
     document.querySelectorAll('.cfg-f').forEach(el=>el.addEventListener('change',preview));
     preview();
     document.getElementById('cfgCancel').addEventListener('click', evieModalHide);
-    document.getElementById('cfgWrite').addEventListener('click', async()=>{
+    writeBtn.addEventListener('click', async()=>{
       try {
-        const res=await apiPost('/export_config', readOverlay());
+        const res=await apiPost('/export_config',
+          Object.assign(readOverlay(), replaceOk ? {overwrite:true} : {}));
         evieModalHide();
         llog('ok', `config written → ${res.path} (profile ${res.profile})`);
         termOut(`config saved: ${res.path}`);
         termOut(`headless: ${res.command}`);
       } catch(e){
+        if (e.status===409 && e.detail && e.detail.code==='exists'){
+          markExists(true, e.detail.message); return;
+        }
         const err=document.getElementById('cfgErr');
         if(err){err.textContent='⚠ '+e.message; err.hidden=false;}
       }
@@ -4450,6 +4856,15 @@ if (LIVE) (function(){
     return body;
   }
   let LAST_SUBREG=null;   // sub_reg of the most recent run (crop-rerun provenance)
+  /* Everything that belongs to the chosen dataset: the ensembles picked from
+     its groups, per-label segmentation keyed by its subfolder names, and a
+     crop given in its pixels.  Called when another dataset is chosen; the run
+     state is resetRunState()'s. */
+  function resetDatasetState(){
+    FORM.group_a=''; FORM.group_b='';
+    FORM.perSub=false; FORM.perLbl={};
+    LAST_SUBREG=null;
+  }
   async function startRun(extraSeg){
     if (runActive){ termOut('a run is already active'); return; }
     if (!LIVE_STATE.dataset){
@@ -4472,7 +4887,12 @@ if (LIVE) (function(){
      the route answers 404, which means the same thing. */
   fetch(api('/api/build'), {headers:{'x-evie-token':TOKEN}})
     .then(async r=>{
-      if (!(r.status===404 || (r.ok && (await r.json()).stale))) return;
+      const b = r.ok ? await r.json().catch(()=>({})) : {};
+      /* the header names the evie this server runs (it was a literal in
+         index.html, which the public release's version never reached) */
+      const ver=document.getElementById('hdrVer');
+      if (ver && b.version) ver.textContent='v'+b.version;
+      if (!(r.status===404 || b.stale)) return;
       termOut('EVIE changed on disk after this dashboard started (a pull or a '+
         'reinstall), so its server is still running the old code. Quit with ⏻ '+
         'and launch again to load the new version.', 'tl-err');
@@ -4506,5 +4926,5 @@ if (LIVE) (function(){
   buildStage();                       // rebuild dropdowns without mock names
   stageRun.hidden=true; stageRun.innerHTML='';   // banner runner appears on RunStarted
   termOut('live mode — pick a dataset and press ▶ run (or type `run <workflow> <path>`)');
-  llog('', 'engine connected; run a workflow to populate views');
+  /* the log's first line comes from the connection itself (connect, onopen) */
 })();
