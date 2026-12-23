@@ -11,7 +11,7 @@
     "gitleaks": "gitleaks detect --source . --redact --report-path=gitleaks-report.json"
   },
   "devDependencies": {
-    "@11ty/eleventy": "^3.0.0",
+    "@11ty/eleventy": "^3.2.0",
     "@eslint/js": "^10.0.1",
     "eslint": "^10.0.0",
     "globals": "^16.0.0",
